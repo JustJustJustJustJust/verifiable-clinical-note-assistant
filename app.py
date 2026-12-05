@@ -9,6 +9,7 @@ import pandas as pd
 import seaborn as sns
 import streamlit as st
 import torch
+import torch.nn as nn
 from transformers import (
     AutoModelForSeq2SeqLM,
     AutoModelForSequenceClassification,
@@ -46,20 +47,45 @@ MEDICAL_PATTERNS = {
 }
 
 
-# --- LOAD MODELS (Memory-Optimized for Cloud Hosting) ---
+def quantize_model_low_ram(model: nn.Module) -> nn.Module:
+    """
+    Convert nn.Linear layers one by one to 8-bit dynamic quantization (qint8)
+    without spiking peak RAM, preserving T5 tied embedding weights.
+    """
+    shared_weight = getattr(getattr(model, "shared", None), "weight", None)
+    for name, module in list(model.named_modules()):
+        if isinstance(module, nn.Linear):
+            if shared_weight is not None and module.weight is shared_weight:
+                module.to(torch.float32)
+                continue
+            parent_name, _, child_name = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            module.to(torch.float32)
+            wrapped = torch.ao.quantization.quantize_dynamic(
+                nn.Sequential(module), {nn.Linear}, dtype=torch.qint8
+            )
+            setattr(parent, child_name, wrapped[0])
+    model.to(torch.float32)
+    gc.collect()
+    return model
+
+
+# --- LOAD MODELS (8-Bit CPU Quantized for < 1.1 GB RAM Footprint) ---
 @st.cache_resource(show_spinner=False)
 def load_models():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
+    load_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
 
     # 1. Primary Generator: FLAN-T5-Large (eager attention required for cross-attention extraction)
     gen_tokenizer = AutoTokenizer.from_pretrained(GENERATOR_PATH)
     gen_model = AutoModelForSeq2SeqLM.from_pretrained(
         GENERATOR_PATH,
         attn_implementation="eager",
-        torch_dtype=model_dtype,
+        torch_dtype=load_dtype,
         low_cpu_mem_usage=True,
     )
+    if device.type == "cpu":
+        gen_model = quantize_model_low_ram(gen_model)
     gen_model.to(device)
     gen_model.eval()
     gc.collect()
@@ -68,9 +94,11 @@ def load_models():
     rat_tokenizer = AutoTokenizer.from_pretrained(RATIONALE_PATH)
     rat_model = AutoModelForSequenceClassification.from_pretrained(
         RATIONALE_PATH,
-        torch_dtype=model_dtype,
+        torch_dtype=load_dtype,
         low_cpu_mem_usage=True,
     )
+    if device.type == "cpu":
+        rat_model = quantize_model_low_ram(rat_model)
     rat_model.to(device)
     rat_model.eval()
     gc.collect()
@@ -78,7 +106,7 @@ def load_models():
     return gen_model, gen_tokenizer, rat_model, rat_tokenizer, device
 
 
-with st.spinner("Loading FLAN-T5-Large and BioClinicalBERT models (first launch takes ~1–2 min)..."):
+with st.spinner("Loading quantized FLAN-T5-Large and BioClinicalBERT models..."):
     gen_model, gen_tokenizer, rat_model, rat_tokenizer, device = load_models()
 
 
@@ -116,7 +144,6 @@ def extract_entities(text: str) -> dict[str, set[str]]:
     extracted = {}
     for cat, pat in MEDICAL_PATTERNS.items():
         matches = set(re.findall(pat, normalized_text, flags=re.IGNORECASE))
-        # Normalize 'gallbladder' -> 'gall bladder' so set intersection matches Appendix B
         extracted[cat] = {re.sub(r"gall\s*bladder", "gall bladder", m) for m in matches}
     return extracted
 
@@ -201,7 +228,7 @@ def extract_bioclinicalbert_rationales(
 
     for sent in sentences:
         formatted = f"section: {section} text: {generated_note} sentence: {sent}"
-        with torch.no_grad():
+        with torch.inference_mode():
             inputs = rat_tokenizer(
                 formatted,
                 truncation=True,
@@ -245,7 +272,6 @@ def extract_cross_attention(
         if not step_attentions:
             continue
         stacked = torch.stack(step_attentions)  # (layers, batch*beams, heads, 1, src_len)
-        # Cast to float32 before averaging/NumPy conversion (NumPy does not support bfloat16)
         beam0_avg = stacked[:, 0, :, 0, :].float().mean(dim=(0, 1))
         all_step_attentions.append(beam0_avg)
 
@@ -258,7 +284,6 @@ def extract_cross_attention(
         outputs.sequences[0], skip_special_tokens=True
     )
 
-    # Isolate the conversation token span inside the prompt
     prefix_len = len(tokenizer.tokenize(prefix))
     suffix_len = len(tokenizer.tokenize(suffix))
     eos_offset = 1 if input_tokens and input_tokens[-1] == "</s>" else 0
@@ -271,13 +296,11 @@ def extract_cross_attention(
         conv_tokens = input_tokens
         attn_conv = attn_matrix
 
-    # Normalize attention weights across source dialogue tokens
     row_sums = attn_conv.sum(axis=1, keepdims=True)
     attn_norm = np.divide(
         attn_conv, row_sums, out=np.zeros_like(attn_conv), where=row_sums > 0
     )
 
-    # Compute overall relative token focus
     avg_weights = attn_norm.mean(axis=0)
     if avg_weights.sum() > 0:
         avg_weights = avg_weights / avg_weights.sum()
@@ -328,7 +351,7 @@ Patient: I have severe abdominal pain.
 Doctor: Have you had any surgeries in the past? 
 Patient: Yes, I had my gallbladder removed 3 years ago. 
 Doctor: Okay, and are you taking any medications? 
-Patient: Just 500mg of Metformin for my diabetes."""
+Patient: Just 500 mg of Metformin for my diabetes."""
 
     transcript_input = st.text_area("Edit or Paste Transcript Here:", default_text, height=250)
 
@@ -357,7 +380,7 @@ with col2:
                     prompt, return_tensors="pt", max_length=512, truncation=True
                 ).to(device)
 
-                with torch.no_grad():
+                with torch.inference_mode():
                     outputs = gen_model.generate(
                         **inputs,
                         max_new_tokens=256,
@@ -372,21 +395,26 @@ with col2:
                     outputs.sequences[0], skip_special_tokens=True
                 ).strip()
 
+                attn_data = extract_cross_attention(
+                    inputs, outputs, gen_tokenizer, prefix, suffix
+                )
+
+                # Release large beam-search attention tensors immediately
+                del outputs, inputs
+                gc.collect()
+
                 # Display Generated Note
                 st.info(generated_note)
 
                 if is_degenerate_output(generated_note):
                     st.warning("⚠️ Degenerate repetition pattern detected in output.")
 
-                # Compute all three XAI signals
+                # Compute remaining XAI signals
                 entity_report = evaluate_entities(cleaned_transcript, generated_note)
                 high_conf_rationales, all_scored_sentences = (
                     extract_bioclinicalbert_rationales(
                         cleaned_transcript, generated_note, section
                     )
-                )
-                attn_data = extract_cross_attention(
-                    inputs, outputs, gen_tokenizer, prefix, suffix
                 )
 
                 # --- XAI DASHBOARD ---
