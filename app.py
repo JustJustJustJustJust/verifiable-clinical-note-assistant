@@ -60,17 +60,22 @@ def release_os_memory() -> None:
 
 
 class Int8Linear(nn.Module):
-    """Pure-PyTorch 8-bit weight-only linear layer (no torch.ao dependency)."""
+    """Pure-PyTorch 8-bit weight-only linear layer that frees source weights immediately."""
 
     def __init__(self, linear: nn.Linear):
         super().__init__()
-        w = linear.weight.detach().to(torch.float32)
-        scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
-        q_w = torch.round(w / scale).to(torch.int8)
+        with torch.no_grad():
+            w = linear.weight.detach().to(torch.float32)
+            # Release original bfloat16 parameter before allocating int8 buffers
+            linear.weight = None
+            scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
+            q_w = torch.round(w / scale).to(torch.int8)
+            del w
         self.register_buffer("q_weight", q_w)
         self.register_buffer("scale", scale.to(torch.bfloat16))
         if linear.bias is not None:
             self.register_buffer("bias", linear.bias.detach().to(torch.bfloat16))
+            linear.bias = None
         else:
             self.bias = None
 
@@ -81,20 +86,24 @@ class Int8Linear(nn.Module):
 
 
 def compress_model_int8(model: nn.Module) -> nn.Module:
-    """Compress nn.Linear layers in-place to int8 (~50% smaller than bfloat16)."""
+    """Compress nn.Linear layers in-place to int8 without spiking peak RAM."""
     shared_weight = getattr(getattr(model, "shared", None), "weight", None)
-    for name, module in list(model.named_modules()):
+    modules_list = list(model.named_modules())
+    for idx, (name, module) in enumerate(modules_list):
         if isinstance(module, nn.Linear):
             if shared_weight is not None and module.weight is shared_weight:
                 continue
             parent_name, _, child_name = name.rpartition(".")
             parent = model.get_submodule(parent_name) if parent_name else model
             setattr(parent, child_name, Int8Linear(module))
+            if idx % 50 == 0:
+                release_os_memory()
+    del modules_list
     release_os_memory()
     return model
 
 
-# --- LOAD MODELS (< 1.0 GB Combined RAM Footprint) ---
+# --- LOAD MODELS (Low-RAM Footprint for Streamlit Community Cloud) ---
 @st.cache_resource(show_spinner=False)
 def load_models():
     torch.set_num_threads(2)
