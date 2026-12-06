@@ -79,6 +79,10 @@ class Int8Linear(nn.Module):
         else:
             self.bias = None
 
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.q_weight
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.q_weight.to(x.dtype) * self.scale.to(x.dtype)
         bias = self.bias.to(x.dtype) if self.bias is not None else None
