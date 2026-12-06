@@ -1,6 +1,8 @@
+import ctypes
 import gc
 import os
 import re
+import shutil
 from collections import Counter
 
 import matplotlib.pyplot as plt
@@ -9,6 +11,8 @@ import pandas as pd
 import seaborn as sns
 import streamlit as st
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from transformers import (
     AutoModelForSeq2SeqLM,
     AutoModelForSequenceClassification,
@@ -46,35 +50,85 @@ MEDICAL_PATTERNS = {
 }
 
 
-# --- LOAD MODELS (bfloat16 for ~1.8 GB Footprint Without Quantization Errors) ---
+def release_os_memory() -> None:
+    """Force Python garbage collection and return freed heap pages to Linux."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+class Int8Linear(nn.Module):
+    """Pure-PyTorch 8-bit weight-only linear layer (no torch.ao dependency)."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        w = linear.weight.detach().to(torch.float32)
+        scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
+        q_w = torch.round(w / scale).to(torch.int8)
+        self.register_buffer("q_weight", q_w)
+        self.register_buffer("scale", scale.to(torch.bfloat16))
+        if linear.bias is not None:
+            self.register_buffer("bias", linear.bias.detach().to(torch.bfloat16))
+        else:
+            self.bias = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.q_weight.to(x.dtype) * self.scale.to(x.dtype)
+        bias = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, bias)
+
+
+def compress_model_int8(model: nn.Module) -> nn.Module:
+    """Compress nn.Linear layers in-place to int8 (~50% smaller than bfloat16)."""
+    shared_weight = getattr(getattr(model, "shared", None), "weight", None)
+    for name, module in list(model.named_modules()):
+        if isinstance(module, nn.Linear):
+            if shared_weight is not None and module.weight is shared_weight:
+                continue
+            parent_name, _, child_name = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, child_name, Int8Linear(module))
+    release_os_memory()
+    return model
+
+
+# --- LOAD MODELS (< 1.0 GB Combined RAM Footprint) ---
 @st.cache_resource(show_spinner=False)
 def load_models():
     torch.set_num_threads(2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
+    load_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
 
     # 1. Primary Generator: FLAN-T5-Large (eager attention required for cross-attention extraction)
     gen_tokenizer = AutoTokenizer.from_pretrained(GENERATOR_PATH)
     gen_model = AutoModelForSeq2SeqLM.from_pretrained(
         GENERATOR_PATH,
         attn_implementation="eager",
-        dtype=model_dtype,
+        dtype=load_dtype,
         low_cpu_mem_usage=True,
     )
+    if device.type == "cpu":
+        gen_model = compress_model_int8(gen_model)
     gen_model.to(device)
     gen_model.eval()
-    gc.collect()
 
     # 2. Rationale Extractor: Fine-tuned BioClinicalBERT
     rat_tokenizer = AutoTokenizer.from_pretrained(RATIONALE_PATH)
     rat_model = AutoModelForSequenceClassification.from_pretrained(
         RATIONALE_PATH,
-        dtype=model_dtype,
+        dtype=load_dtype,
         low_cpu_mem_usage=True,
     )
+    if device.type == "cpu":
+        rat_model = compress_model_int8(rat_model)
     rat_model.to(device)
     rat_model.eval()
-    gc.collect()
+
+    # Remove downloaded Hub cache files once weights are resident in RAM
+    shutil.rmtree(os.path.expanduser("~/.cache/huggingface/hub"), ignore_errors=True)
+    release_os_memory()
 
     return gen_model, gen_tokenizer, rat_model, rat_tokenizer, device
 
@@ -296,6 +350,58 @@ def extract_cross_attention(
     }
 
 
+@st.cache_data(max_entries=10, show_spinner=False)
+def run_clinical_xai_pipeline(cleaned_transcript: str, section: str) -> dict:
+    """Run generation + all three XAI tracks and release temporary tensors."""
+    prefix = (
+        f"Generate the {section} section of a clinical note from this "
+        f"doctor-patient conversation.\n\nConversation: "
+    )
+    suffix = f"\n\n{section}:"
+    prompt = f"{prefix}{cleaned_transcript}{suffix}"
+
+    inputs = gen_tokenizer(
+        prompt, return_tensors="pt", max_length=512, truncation=True
+    ).to(device)
+
+    with torch.inference_mode():
+        outputs = gen_model.generate(
+            **inputs,
+            max_new_tokens=256,
+            num_beams=4,
+            no_repeat_ngram_size=3,
+            do_sample=False,
+            output_attentions=True,
+            return_dict_in_generate=True,
+        )
+
+    generated_note = gen_tokenizer.decode(
+        outputs.sequences[0], skip_special_tokens=True
+    ).strip()
+
+    attn_data = extract_cross_attention(
+        inputs, outputs, gen_tokenizer, prefix, suffix
+    )
+
+    del outputs, inputs
+    release_os_memory()
+
+    entity_report = evaluate_entities(cleaned_transcript, generated_note)
+    high_conf_rationales, all_scored_sentences = extract_bioclinicalbert_rationales(
+        cleaned_transcript, generated_note, section
+    )
+    release_os_memory()
+
+    return {
+        "generated_note": generated_note,
+        "is_degenerate": is_degenerate_output(generated_note),
+        "entity_report": entity_report,
+        "high_conf_rationales": high_conf_rationales,
+        "all_scored_sentences": all_scored_sentences,
+        "attn_data": attn_data,
+    }
+
+
 # --- UI LAYOUT ---
 col1, col2 = st.columns(2)
 
@@ -341,54 +447,19 @@ with col2:
         else:
             with st.spinner("Generating SOAP note and computing Explanation Map..."):
                 cleaned_transcript = clean_dialogue(transcript_input)
+                result = run_clinical_xai_pipeline(cleaned_transcript, section)
 
-                prefix = (
-                    f"Generate the {section} section of a clinical note from this "
-                    f"doctor-patient conversation.\n\nConversation: "
-                )
-                suffix = f"\n\n{section}:"
-                prompt = f"{prefix}{cleaned_transcript}{suffix}"
-
-                inputs = gen_tokenizer(
-                    prompt, return_tensors="pt", max_length=512, truncation=True
-                ).to(device)
-
-                with torch.inference_mode():
-                    outputs = gen_model.generate(
-                        **inputs,
-                        max_new_tokens=256,
-                        num_beams=4,
-                        no_repeat_ngram_size=3,
-                        do_sample=False,
-                        output_attentions=True,
-                        return_dict_in_generate=True,
-                    )
-
-                generated_note = gen_tokenizer.decode(
-                    outputs.sequences[0], skip_special_tokens=True
-                ).strip()
-
-                attn_data = extract_cross_attention(
-                    inputs, outputs, gen_tokenizer, prefix, suffix
-                )
-
-                # Free beam-search cross-attention tensors immediately to stay well under 2.7 GB
-                del outputs, inputs
-                gc.collect()
+                generated_note = result["generated_note"]
+                entity_report = result["entity_report"]
+                high_conf_rationales = result["high_conf_rationales"]
+                all_scored_sentences = result["all_scored_sentences"]
+                attn_data = result["attn_data"]
 
                 # Display Generated Note
                 st.info(generated_note)
 
-                if is_degenerate_output(generated_note):
+                if result["is_degenerate"]:
                     st.warning("⚠️ Degenerate repetition pattern detected in output.")
-
-                # Compute remaining XAI signals
-                entity_report = evaluate_entities(cleaned_transcript, generated_note)
-                high_conf_rationales, all_scored_sentences = (
-                    extract_bioclinicalbert_rationales(
-                        cleaned_transcript, generated_note, section
-                    )
-                )
 
                 # --- XAI DASHBOARD ---
                 st.markdown("### 🔍 Explainability (XAI) Dashboard")
