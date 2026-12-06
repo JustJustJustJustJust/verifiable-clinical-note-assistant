@@ -9,7 +9,6 @@ import pandas as pd
 import seaborn as sns
 import streamlit as st
 import torch
-import torch.nn as nn
 from transformers import (
     AutoModelForSeq2SeqLM,
     AutoModelForSequenceClassification,
@@ -47,45 +46,21 @@ MEDICAL_PATTERNS = {
 }
 
 
-def quantize_model_low_ram(model: nn.Module) -> nn.Module:
-    """
-    Convert nn.Linear layers one by one to 8-bit dynamic quantization (qint8)
-    without spiking peak RAM, preserving T5 tied embedding weights.
-    """
-    shared_weight = getattr(getattr(model, "shared", None), "weight", None)
-    for name, module in list(model.named_modules()):
-        if isinstance(module, nn.Linear):
-            if shared_weight is not None and module.weight is shared_weight:
-                module.to(torch.float32)
-                continue
-            parent_name, _, child_name = name.rpartition(".")
-            parent = model.get_submodule(parent_name) if parent_name else model
-            module.to(torch.float32)
-            wrapped = torch.ao.quantization.quantize_dynamic(
-                nn.Sequential(module), {nn.Linear}, dtype=torch.qint8
-            )
-            setattr(parent, child_name, wrapped[0])
-    model.to(torch.float32)
-    gc.collect()
-    return model
-
-
-# --- LOAD MODELS (8-Bit CPU Quantized for < 1.1 GB RAM Footprint) ---
+# --- LOAD MODELS (bfloat16 for ~1.8 GB Footprint Without Quantization Errors) ---
 @st.cache_resource(show_spinner=False)
 def load_models():
+    torch.set_num_threads(2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    load_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
+    model_dtype = torch.float16 if torch.cuda.is_available() else torch.bfloat16
 
     # 1. Primary Generator: FLAN-T5-Large (eager attention required for cross-attention extraction)
     gen_tokenizer = AutoTokenizer.from_pretrained(GENERATOR_PATH)
     gen_model = AutoModelForSeq2SeqLM.from_pretrained(
         GENERATOR_PATH,
         attn_implementation="eager",
-        torch_dtype=load_dtype,
+        dtype=model_dtype,
         low_cpu_mem_usage=True,
     )
-    if device.type == "cpu":
-        gen_model = quantize_model_low_ram(gen_model)
     gen_model.to(device)
     gen_model.eval()
     gc.collect()
@@ -94,11 +69,9 @@ def load_models():
     rat_tokenizer = AutoTokenizer.from_pretrained(RATIONALE_PATH)
     rat_model = AutoModelForSequenceClassification.from_pretrained(
         RATIONALE_PATH,
-        torch_dtype=load_dtype,
+        dtype=model_dtype,
         low_cpu_mem_usage=True,
     )
-    if device.type == "cpu":
-        rat_model = quantize_model_low_ram(rat_model)
     rat_model.to(device)
     rat_model.eval()
     gc.collect()
@@ -106,7 +79,7 @@ def load_models():
     return gen_model, gen_tokenizer, rat_model, rat_tokenizer, device
 
 
-with st.spinner("Loading quantized FLAN-T5-Large and BioClinicalBERT models..."):
+with st.spinner("Loading FLAN-T5-Large and BioClinicalBERT models..."):
     gen_model, gen_tokenizer, rat_model, rat_tokenizer, device = load_models()
 
 
@@ -399,7 +372,7 @@ with col2:
                     inputs, outputs, gen_tokenizer, prefix, suffix
                 )
 
-                # Release large beam-search attention tensors immediately
+                # Free beam-search cross-attention tensors immediately to stay well under 2.7 GB
                 del outputs, inputs
                 gc.collect()
 
@@ -458,15 +431,7 @@ with col2:
                     )
 
                     df = pd.DataFrame(entity_report["rows"])
-
-                    def highlight_status(row):
-                        if "OMITTED" in row["Status"]:
-                            return ["background-color: #ffcccc"] * len(row)
-                        if "UNGROUNDED" in row["Status"]:
-                            return ["background-color: #fff3cd"] * len(row)
-                        return ["background-color: #ccffcc"] * len(row)
-
-                    st.table(df.style.apply(highlight_status, axis=1))
+                    st.dataframe(df, use_container_width=True, hide_index=True)
 
                 # TAB 2: BIOCLINICALBERT SENTENCE RATIONALES (>= 0.95)
                 with tab2:
