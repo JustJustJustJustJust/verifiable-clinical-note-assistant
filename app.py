@@ -3,9 +3,6 @@ import gc
 import os
 import re
 import shutil
-import preprocess_dialogue
-import audit_entity_preservation
-import aggregate_word_level_attention
 from collections import Counter
 
 import matplotlib.pyplot as plt
@@ -22,6 +19,14 @@ from transformers import (
     AutoTokenizer,
 )
 
+# Import upgraded XAI functions from xai_refinements.py (must be in the same repo folder)
+from xai_refinements import (
+    MEDICAL_PATTERNS,
+    aggregate_word_level_attention,
+    audit_entity_preservation,
+    preprocess_dialogue,
+)
+
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="Verifiable Clinical Note Assistant", layout="wide")
 st.title("🩺 Verifiable Clinical Note Assistant")
@@ -36,21 +41,6 @@ RATIONALE_PATH = os.getenv("RATIONALE_PATH", "ChillGuy-25/bioclinicalbert-ration
 # --- MANUSCRIPT THRESHOLDS (Chapters 3–4, Appendices B–D) ---
 RATIONALE_THRESHOLD = 0.95    # Strict >= 0.95 confidence cutoff (Section 3.3)
 PRESERVATION_TARGET = 0.75    # >= 75% clinical preservation target (Section 3.3)
-
-# Exact Appendix B regular-expression patterns (case-insensitive, word-boundary)
-MEDICAL_PATTERNS = {
-    "Administration": r"\b(?:mg|ml|tablet|capsule|bid|tid|qid|daily|qd|po|iv|oral|injection|dose)\b",
-    "Numbers": r"\b\d+\b",
-    "Conditions": (
-        r"\b(?:hypertension|diabetes|fever|cough|pain|nausea|infection|asthma|"
-        r"heart|lung|kidney|liver|arthritis|cancer|pneumonia|covid|flu|gall\s*bladder)\b"
-    ),
-    "Durations": r"\b(?:days|weeks|months|years|hours|minutes)\b",
-    "Symptoms": (
-        r"\b(?:headache|fatigue|dizziness|shortness of breath|chest pain|"
-        r"vomiting|diarrhea|constipation|rash|swelling)\b"
-    ),
-}
 
 
 def release_os_memory() -> None:
@@ -69,7 +59,6 @@ class Int8Linear(nn.Module):
         super().__init__()
         with torch.no_grad():
             w = linear.weight.detach().to(torch.float32)
-            # Release original bfloat16 parameter before allocating int8 buffers
             linear.weight = None
             scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
             q_w = torch.round(w / scale).to(torch.int8)
@@ -153,24 +142,28 @@ with st.spinner("Loading FLAN-T5-Large and BioClinicalBERT models..."):
     gen_model, gen_tokenizer, rat_model, rat_tokenizer, device = load_models()
 
 
-# --- PREPROCESSING (Section 3.2) ---
-def clean_dialogue(text: str) -> str:
-    """Strip newlines, collapse spaces, and normalize all 11 MTS-Dialog speaker tags."""
-    cleaned = text.replace("\r\n", " ").replace("\n", " ")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    cleaned = re.sub(
+# --- PREPROCESSING (Section 3.2 + Panel Comment #5 Refinement) ---
+def clean_dialogue(text: str, section: str = "GENHX") -> str:
+    """
+    Normalize all 11 MTS-Dialog speaker variants and apply non-destructive turn
+    normalization via xai_refinements.preprocess_dialogue while preserving the
+    fine-tuned FLAN-T5 prompt wrapper.
+    """
+    pre_norm = re.sub(
         r"\b(?:doctor(?:_2)?|docotr_2|guest_clinician|guest_clinican)\s*:",
         "Doctor:",
-        cleaned,
+        text,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(
+    pre_norm = re.sub(
         r"\b(?:patient|(?:guest|gest)_family(?:_\d+)?)\s*:",
         "Patient:",
-        cleaned,
+        pre_norm,
         flags=re.IGNORECASE,
     )
-    return cleaned
+    formatted = preprocess_dialogue(pre_norm, section)
+    _, _, dialogue_body = formatted.partition("\n")
+    return re.sub(r"\s+", " ", dialogue_body).strip()
 
 
 def split_sentences(text: str) -> list[str]:
@@ -179,52 +172,67 @@ def split_sentences(text: str) -> list[str]:
     return [s.strip() for s in parts if s.strip()]
 
 
-# --- ENTITY TRACKING & DIAGNOSTICS (Eq. 3.3.1, Sections 3.3 & 3.4) ---
-def extract_entities(text: str) -> dict[str, set[str]]:
-    if isinstance(text, list):
-        text = " ".join(text)
-    normalized_text = text.lower()
-    extracted = {}
-    for cat, pat in MEDICAL_PATTERNS.items():
-        matches = set(re.findall(pat, normalized_text, flags=re.IGNORECASE))
-        extracted[cat] = {re.sub(r"gall\s*bladder", "gall bladder", m) for m in matches}
-    return extracted
+# --- ASSERTION-AWARE ENTITY TRACKING (Eq. 3.3.1 + Panel Comment #6 Refinement) ---
+def _parse_tagged_items(tagged_list: list[str]) -> dict[str, list[str]]:
+    """Group 'token [Category]' strings from EntityAuditReport by category."""
+    grouped: dict[str, list[str]] = {cat: [] for cat in MEDICAL_PATTERNS}
+    grouped["Biomedical_NER"] = []
+    for entry in tagged_list:
+        match = re.match(r"^(.*)\s+\[([^\]]+)\]$", entry)
+        if match:
+            tok, cat = match.group(1).strip(), match.group(2).strip()
+            grouped.setdefault(cat, []).append(tok)
+    return grouped
 
 
 def evaluate_entities(conversation: str, generated_note: str) -> dict:
-    r"""
-    Compute Equation 3.3.1 Token Preservation Score and bidirectional set differences:
-    - Missing (omissions): Entities_conv \ Entities_note
-    - Ungrounded (fabrications): Entities_note \ Entities_conv
     """
-    conv_ents = extract_entities(conversation)
-    note_ents = extract_entities(generated_note)
+    Run assertion-aware, unit-normalized clinical entity auditing via
+    xai_refinements.audit_entity_preservation (eliminates negated symptom false
+    positives like 'no fever' and spacing mismatches like '500mg').
+    """
+    audit = audit_entity_preservation(
+        source_dialogue=conversation,
+        generated_note=generated_note,
+        safety_threshold=PRESERVATION_TARGET,
+    )
 
-    conv_set = {(cat, tok) for cat, toks in conv_ents.items() for tok in toks}
-    note_set = {(cat, tok) for cat, toks in note_ents.items() for tok in toks}
+    preserved_map = _parse_tagged_items(audit.affirmed_preserved)
+    omitted_map = _parse_tagged_items(audit.affirmed_omitted)
+    ungrounded_map = _parse_tagged_items(audit.affirmed_ungrounded)
+    negated_map = _parse_tagged_items(audit.negated_source)
 
-    preserved_set = conv_set.intersection(note_set)
-    preservation_score = len(preserved_set) / len(conv_set) if conv_set else 1.0
+    flip_map: dict[str, list[str]] = {cat: [] for cat in MEDICAL_PATTERNS}
+    flip_map["Biomedical_NER"] = []
+    for flip in audit.polarity_flips:
+        cat, _, detail = flip.partition(":")
+        if cat.strip() in flip_map:
+            flip_map[cat.strip()].append(detail.strip())
+
+    categories_to_show = list(MEDICAL_PATTERNS.keys())
+    if (
+        preserved_map["Biomedical_NER"]
+        or omitted_map["Biomedical_NER"]
+        or ungrounded_map["Biomedical_NER"]
+        or negated_map["Biomedical_NER"]
+    ):
+        categories_to_show.append("Biomedical_NER")
 
     rows = []
-    has_omissions = False
-    has_ungrounded = False
+    for cat in categories_to_show:
+        pres = preserved_map.get(cat, [])
+        miss = omitted_map.get(cat, [])
+        ungr = ungrounded_map.get(cat, [])
+        neg = negated_map.get(cat, [])
+        flips = flip_map.get(cat, [])
 
-    for cat in MEDICAL_PATTERNS:
-        preserved = sorted(conv_ents[cat].intersection(note_ents[cat]))
-        missing = sorted(conv_ents[cat] - note_ents[cat])
-        ungrounded = sorted(note_ents[cat] - conv_ents[cat])
-
-        if missing:
-            has_omissions = True
-        if ungrounded:
-            has_ungrounded = True
-
-        if missing and ungrounded:
+        if flips:
+            status = "🚨 POLARITY FLIP"
+        elif miss and ungr:
             status = "⚠️ OMITTED & UNGROUNDED"
-        elif missing:
+        elif miss:
             status = "❌ OMITTED"
-        elif ungrounded:
+        elif ungr:
             status = "⚠️ UNGROUNDED"
         else:
             status = "✅ PRESERVED"
@@ -232,18 +240,21 @@ def evaluate_entities(conversation: str, generated_note: str) -> dict:
         rows.append(
             {
                 "Category": cat,
-                "Preserved": ", ".join(preserved) if preserved else "—",
-                "Missing (Omitted)": ", ".join(missing) if missing else "None",
-                "Ungrounded (Added)": ", ".join(ungrounded) if ungrounded else "None",
+                "Preserved": ", ".join(pres) if pres else "—",
+                "Missing (Omitted)": ", ".join(miss) if miss else "None",
+                "Negated (Excluded)": ", ".join(neg) if neg else "None",
+                "Ungrounded / Flips": ", ".join(ungr + flips) if (ungr or flips) else "None",
                 "Status": status,
             }
         )
 
     return {
-        "score": preservation_score,
-        "meets_target": preservation_score >= PRESERVATION_TARGET,
-        "has_omissions": has_omissions,
-        "has_ungrounded": has_ungrounded,
+        "score": audit.preservation_score,
+        "meets_target": audit.preservation_score >= PRESERVATION_TARGET,
+        "has_omissions": bool(audit.affirmed_omitted),
+        "has_ungrounded": bool(audit.affirmed_ungrounded),
+        "has_polarity_flips": bool(audit.polarity_flips),
+        "requires_review": audit.requires_clinician_review,
         "rows": rows,
     }
 
@@ -289,7 +300,7 @@ def extract_bioclinicalbert_rationales(
     return high_conf, all_scored
 
 
-# --- REAL CROSS-ATTENTION EXTRACTION (Section 3.3 Component 4) ---
+# --- REAL CROSS-ATTENTION EXTRACTION (Subword-Merged & Sink-Filtered) ---
 def _is_medical_token(clean_tok: str) -> bool:
     if not clean_tok:
         return False
@@ -307,8 +318,9 @@ def extract_cross_attention(
     suffix: str,
 ) -> dict | None:
     """
-    Average cross-attention weights across layers and heads for the winning beam,
-    slice to the source dialogue tokens, and normalize per generation step.
+    Average cross-attention weights across layers and heads for beam 0, slice to
+    dialogue tokens, merge SentencePiece subwords, and filter stopword sinks via
+    xai_refinements.aggregate_word_level_attention.
     """
     all_step_attentions = []
     for step_attentions in (outputs.cross_attentions or ()):
@@ -339,30 +351,39 @@ def extract_cross_attention(
         conv_tokens = input_tokens
         attn_conv = attn_matrix
 
+    # Align matrix dimensions cleanly with non-special token lists
+    aligned_gen_len = min(attn_conv.shape[0], len(gen_tokens))
+    aligned_src_len = min(attn_conv.shape[1], len(conv_tokens))
+    attn_conv = attn_conv[:aligned_gen_len, :aligned_src_len]
+    conv_tokens = conv_tokens[:aligned_src_len]
+    gen_tokens = gen_tokens[:aligned_gen_len]
+
     row_sums = attn_conv.sum(axis=1, keepdims=True)
     attn_norm = np.divide(
         attn_conv, row_sums, out=np.zeros_like(attn_conv), where=row_sums > 0
     )
 
-    avg_weights = attn_norm.mean(axis=0)
-    if avg_weights.sum() > 0:
-        avg_weights = avg_weights / avg_weights.sum()
+    # Merge subword fragments (e.g., gall/bla/d/der -> gallbladder) & rank clinical words
+    merged_src_words, merged_tgt_words, word_attn, ranked_clinical = (
+        aggregate_word_level_attention(
+            source_tokens=conv_tokens,
+            target_tokens=gen_tokens,
+            cross_attn_matrix=attn_norm,
+            filter_stopwords=True,
+        )
+    )
 
-    top_tokens = []
-    for idx, weight in sorted(
-        enumerate(avg_weights.tolist()), key=lambda x: x[1], reverse=True
-    ):
-        clean = conv_tokens[idx].replace("▁", "").strip()
-        if clean and len(clean) > 1 and weight > 0.001:
-            top_tokens.append((clean, weight))
-        if len(top_tokens) == 8:
-            break
+    # Re-normalize merged word rows so each generated word row sums to 1.0
+    word_row_sums = word_attn.sum(axis=1, keepdims=True)
+    word_attn_norm = np.divide(
+        word_attn, word_row_sums, out=np.zeros_like(word_attn), where=word_row_sums > 0
+    )
 
     return {
-        "matrix": attn_norm,
-        "conv_tokens": conv_tokens,
-        "gen_tokens": gen_tokens,
-        "top_tokens": top_tokens,
+        "matrix": word_attn_norm,
+        "conv_tokens": merged_src_words,
+        "gen_tokens": merged_tgt_words,
+        "top_tokens": ranked_clinical[:8],
     }
 
 
@@ -462,7 +483,7 @@ with col2:
             st.warning("Please enter a conversation transcript.")
         else:
             with st.spinner("Generating SOAP note and computing Explanation Map..."):
-                cleaned_transcript = clean_dialogue(transcript_input)
+                cleaned_transcript = clean_dialogue(transcript_input, section)
                 result = run_clinical_xai_pipeline(cleaned_transcript, section)
 
                 generated_note = result["generated_note"]
@@ -480,14 +501,14 @@ with col2:
                 # --- XAI DASHBOARD ---
                 st.markdown("### 🔍 Explainability (XAI) Dashboard")
 
-                if entity_report["has_omissions"] or entity_report["has_ungrounded"]:
+                if entity_report["requires_review"]:
                     st.error(
-                        "🚨 **Clinician Review Required:** Entity discrepancies detected "
+                        "🚨 **Clinician Review Required:** Entity discrepancies or polarity flips detected "
                         "(see Entity Tracking tab)."
                     )
                 else:
                     st.success(
-                        "✅ **Ready for Sign-off:** All tracked clinical entities preserved "
+                        "✅ **Ready for Sign-off:** All affirmed clinical entities preserved "
                         "with no ungrounded additions."
                     )
 
@@ -499,11 +520,11 @@ with col2:
                     ]
                 )
 
-                # TAB 1: DETERMINISTIC ENTITY TRACKING (Equation 3.3.1)
+                # TAB 1: ASSERTION-AWARE ENTITY TRACKING (Equation 3.3.1)
                 with tab1:
                     m1, m2 = st.columns(2)
                     m1.metric(
-                        label="Token Preservation Score (Eq. 3.3.1)",
+                        label="Affirmed Entity Preservation (Eq. 3.3.1)",
                         value=f"{entity_report['score']:.1%}",
                         delta="Meets ≥75% Target"
                         if entity_report["meets_target"]
@@ -567,12 +588,12 @@ with col2:
                         )
                         st.dataframe(scores_df, use_container_width=True, hide_index=True)
 
-                # TAB 3: REAL CROSS-ATTENTION VISUALIZATION
+                # TAB 3: WORD-MERGED CROSS-ATTENTION VISUALIZATION
                 with tab3:
-                    st.markdown("**2D Cross-Attention Token Alignment Grid**")
+                    st.markdown("**2D Cross-Attention Word Alignment Grid**")
                     st.caption(
-                        "Averaged across attention heads and layers for beam 0. "
-                        "★ marks Appendix B tracked medical entities."
+                        "Subword pieces merged into whole words across layers and heads (beam 0). "
+                        "★ marks tracked medical entities."
                     )
 
                     if attn_data is not None:
@@ -584,15 +605,11 @@ with col2:
                         max_src = min(matrix.shape[1], len(conv_tokens), 55)
 
                         display_matrix = matrix[:max_gen, :max_src]
-                        x_labels = []
-                        for tok in conv_tokens[:max_src]:
-                            clean = tok.replace("▁", "").strip()
-                            x_labels.append(
-                                f"★{clean}" if _is_medical_token(clean) else clean
-                            )
-                        y_labels = [
-                            tok.replace("▁", "").strip() for tok in gen_tokens[:max_gen]
+                        x_labels = [
+                            f"★{tok}" if _is_medical_token(tok) else tok
+                            for tok in conv_tokens[:max_src]
                         ]
+                        y_labels = gen_tokens[:max_gen]
 
                         fig, ax = plt.subplots(figsize=(12, 5))
                         sns.heatmap(
@@ -605,17 +622,17 @@ with col2:
                         )
                         plt.xticks(rotation=60, ha="right", fontsize=8)
                         plt.yticks(rotation=0, fontsize=8)
-                        plt.xlabel("Source Dialogue Tokens")
-                        plt.ylabel("Generated Note Tokens")
+                        plt.xlabel("Source Dialogue Words (Subwords Merged)")
+                        plt.ylabel("Generated Note Words")
                         plt.tight_layout()
                         st.pyplot(fig)
                         plt.close(fig)
 
                         if attn_data["top_tokens"]:
-                            st.markdown("**Top Attended Source Tokens:**")
+                            st.markdown("**Top Attended Clinical Source Words (Stopword Sinks Filtered):**")
                             top_df = pd.DataFrame(
                                 [
-                                    {"Token": tok, "Relative Weight": f"{w:.2%}"}
+                                    {"Word": tok, "Clinical Attention Share": f"{w:.2%}"}
                                     for tok, w in attn_data["top_tokens"]
                                 ]
                             )
